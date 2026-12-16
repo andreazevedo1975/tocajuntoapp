@@ -929,7 +929,7 @@ body.is-playing .song.active .song-disc{animation-play-state:running}
             <button class="btn" id="syncUpBtn" aria-label="Atrasar a cifra em 0,1 segundo">+0,1s</button>
             <button class="btn" id="syncResetBtn">Zerar</button>
           </div>
-          <p>Nesta parte, nenhuma música tem âncoras medidas no áudio: as trocas são <strong>estimadas</strong>, distribuindo os acordes proporcionalmente pela duração da faixa a partir dos 2s. Se o acorde trocar antes da nota, aperta <strong>+0,1s</strong> pra atrasar a cifra; se trocar depois, <strong>−0,1s</strong> pra adiantar.</p>
+          <p>Nesta parte, nenhuma música tem âncoras medidas no áudio: as trocas são <strong>estimadas</strong>, distribuindo os acordes proporcionalmente pela duração da faixa, com uma compensação padrão de 1,5s pro silêncio/intro inicial do vídeo somada à entrada de 2s — e a cifra anda pelo tempo real do player: se o vídeo travar pra carregar, ela congela junto. Se o acorde trocar antes da nota, aperta <strong>+0,1s</strong> pra atrasar a cifra; se trocar depois, <strong>−0,1s</strong> pra adiantar.</p>
         </div>
       </section>
     </main>
@@ -1755,8 +1755,31 @@ function armPlayWatchdog(ext){
     failPlay();
   },1600);
 }
+/* Offset de entrada padrão: estimativa conservadora do silêncio/intro
+   inicial típico do vídeo (1–2s antes de a música entrar de fato).
+   NÃO é âncora medida por música — por isso só vale pra música sem
+   âncoras; música calibrada com anchors já traz a entrada medida e
+   recebe 0. Soma ao "intro" existente em barTime/currentBar, é
+   subtraído do tempo útil do slot efetivo pra não empurrar deriva
+   pro fim, e o ajuste fino ± (syncAdj) continua por cima. */
+var ENTRY_OFFSET=1.5;
+function entryOffset(song){return (song.anchors&&song.anchors.length>1)?0:ENTRY_OFFSET;}
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  /* Com telemetria, o tempo real do player manda: só extrapola entre
+     um currentTime e outro enquanto o vídeo está tocando de fato
+     (ytState===1), com teto de 2,5s desde a última telemetria.
+     Buffer (3), pausa (2), cued (5) e carregamento congelam a cifra
+     em ytTime — antes o "||localPlaying" fazia a cifra andar pelo
+     relógio local enquanto o vídeo ainda estava parado/silencioso,
+     e ela saía adiantada. Seek move ytTime junto e a telemetria
+     seguinte confirma/corrige. Se o estado nunca vier mas o
+     currentTime avançar, a cifra segue em degraus pela telemetria:
+     ancorada no tempo real, nunca adiantada. */
+  if(comms)return ytTime+(ytState===1?Math.min((Date.now()-ytStamp)/1000,2.5)*SPEEDS[speedIdx]:0);
+  /* Fallback sem telemetria (player barrado): relógio local desde o
+     clique, com o mesmo offset de entrada aplicado via
+     barTime/currentBar (intro+entryOffset+syncAdj). É estimativa —
+     a tela mantém o rótulo "sincronia estimada". */
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -1937,13 +1960,13 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*song.slot;
   }
-  if(song.slot)return song.intro+syncAdj+i*song.slot;
+  if(song.slot)return song.intro+entryOffset(song)+syncAdj+i*song.slot;
   /* sem duração conhecida: cada acorde dura "beats" tempos no bpm da
      faixa — 120/bpm só valia pra beats=2 e rodava 2× rápido nas 88
      músicas com beats=4 */
-  if(!dur)return song.intro+syncAdj+i*((song.beats||4)*60/song.bpm);
-  var usable=Math.max(dur-song.intro-2,10);
-  return song.intro+syncAdj+usable*(i/bars.length);
+  if(!dur)return song.intro+entryOffset(song)+syncAdj+i*((song.beats||4)*60/song.bpm);
+  var usable=Math.max(dur-2-song.intro-entryOffset(song),10);
+  return song.intro+entryOffset(song)+syncAdj+usable*(i/bars.length);
 }
 function seekToTime(t){
   t=Math.max(0,t);
@@ -1953,7 +1976,7 @@ function seekToTime(t){
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur],dur=comms?ytDur:0;
-  var start=song.intro+syncAdj;
+  var start=song.intro+entryOffset(song)+syncAdj;
   if(t<start)return 0;
   if(song.anchors&&song.anchors.length>1){
     var a=song.anchors,tt=t-syncAdj;
@@ -1969,7 +1992,7 @@ function currentBar(t){
   }
   if(song.slot)return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/song.slot)));
   if(!dur)return Math.min(bars.length-1,Math.floor((t-start)/((song.beats||4)*60/song.bpm)));
-  var usable=Math.max(dur-song.intro-2,10);
+  var usable=Math.max(dur-2-song.intro-entryOffset(song),10);
   return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/usable*bars.length)));
 }
 function showBar(i){
