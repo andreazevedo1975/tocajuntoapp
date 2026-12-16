@@ -1142,12 +1142,16 @@ body.is-playing .song.active .thumb-disc img{animation-play-state:running}
    ("beats" tempos por acorde). Com "anchors" ([compasso, segundo] medidos
    na faixa: entrada, voz, refrões e fim), o tempo de cada acorde interpola
    entre as âncoras. Nesta Parte 4 nenhuma música tem "slot" nem "anchors"
-   medidos (0/100 calibradas): a sincronia é ESTIMADA — cada acorde dura
-   "beats" tempos no andamento da faixa (2 tempos, beats=2), com o slot
-   corrigido pela duração real do vídeo dentro de um limite (clamp) pra
-   não esticar nem comprimir o andamento além do plausível. Nada de
-   âncora inventada: o rótulo "sincronia estimada" fica à vista e o
-   ajuste fino de sincronia corrige o desvio que sobrar. */
+   medidos (0/100 calibradas): a sincronia é ESTIMADA — intro estimado
+   mais um offset de entrada padrão de 1,5s (ENTRY_OFFSET, estimativa
+   conservadora do silêncio/intro inicial típico do vídeo, não âncora
+   medida), e a posição da cifra deriva do tempo real do player, com
+   extrapolação entre telemetrias só tocando e com teto de 2,5s. Cada
+   acorde dura "beats" tempos no andamento da faixa (2 tempos, beats=2),
+   com o slot corrigido pela duração real do vídeo dentro de um limite
+   (clamp) pra não esticar nem comprimir o andamento além do plausível.
+   Nada de âncora inventada: o rótulo "sincronia estimada" fica à vista
+   e o ajuste fino de sincronia corrige o desvio que sobrar. */
 var SONGS=[
  {"title": "In the End", "artist": "Linkin Park", "year": 2000, "key": "D#m", "bpm": 105, "video": "eVTXPUF4Oz4", "level": 2, "plan": "basico", "intro": 2.0, "beats": 2, "sections": [["Intro", ["D#m", "B", "F#", "C#"], 1], ["Verso", ["D#m", "B", "F#", "C#", "D#m", "B", "F#", "C#"], 2], ["Refrão", ["D#m", "B", "F#", "C#"], 2], ["Verso", ["D#m", "B", "F#", "C#", "D#m", "B", "F#", "C#"], 2], ["Refrão", ["D#m", "B", "F#", "C#"], 2], ["Verso", ["D#m", "B", "F#", "C#", "D#m", "B", "F#", "C#"], 2], ["Refrão", ["D#m", "B", "F#", "C#"], 2], ["Ponte", ["D#m", "B", "F#", "C#"], 2], ["Solo", ["D#m", "B", "F#", "C#", "D#m", "B", "F#", "C#"], 2], ["Refrão", ["D#m", "B", "F#", "C#"], 2], ["Verso", ["D#m", "B", "F#", "C#", "D#m", "B", "F#", "C#"], 2], ["Refrão", ["D#m", "B", "F#", "C#"], 2], ["Verso", ["D#m", "B", "F#", "C#", "D#m", "B", "F#", "C#"], 2], ["Refrão", ["D#m", "B", "F#", "C#"], 2], ["Verso", ["D#m", "B", "F#", "C#", "D#m", "B", "F#", "C#"], 2], ["Refrão final", ["D#m", "B", "F#", "C#"], 3]]},
  {"title": "Numb", "artist": "Linkin Park", "year": 2003, "key": "F#m", "bpm": 110, "video": "kXYiU_JCYtU", "level": 1, "plan": "basico", "intro": 2.0, "beats": 2, "sections": [["Intro", ["F#m", "D", "A", "E"], 1], ["Verso", ["F#m", "D", "A", "E", "F#m", "D", "A", "E"], 2], ["Refrão", ["F#m", "D", "A", "E"], 2], ["Verso", ["F#m", "D", "A", "E", "F#m", "D", "A", "E"], 2], ["Refrão", ["F#m", "D", "A", "E"], 2], ["Verso", ["F#m", "D", "A", "E", "F#m", "D", "A", "E"], 2], ["Refrão", ["F#m", "D", "A", "E"], 2], ["Ponte", ["F#m", "D", "A", "E"], 2], ["Solo", ["F#m", "D", "A", "E", "F#m", "D", "A", "E"], 2], ["Refrão", ["F#m", "D", "A", "E"], 2], ["Verso", ["F#m", "D", "A", "E", "F#m", "D", "A", "E"], 2], ["Refrão", ["F#m", "D", "A", "E"], 2], ["Verso", ["F#m", "D", "A", "E", "F#m", "D", "A", "E"], 2], ["Refrão", ["F#m", "D", "A", "E"], 2], ["Verso", ["F#m", "D", "A", "E", "F#m", "D", "A", "E"], 2], ["Refrão", ["F#m", "D", "A", "E"], 2], ["Refrão final", ["F#m", "D", "A", "E"], 3]]},
@@ -1522,6 +1526,20 @@ function diagramSVG(c){
 
 var cur=0,semi=0,speedIdx=0,syncAdj=0;
 var SPEEDS=[1,0.75,0.5,1.25];
+/* Offset de entrada padrão: muitos vídeos do YouTube têm 1–2s de
+   silêncio/intro antes de a música entrar de fato. 1,5s é uma
+   estimativa conservadora desse atraso — NÃO é âncora medida por
+   música. Soma-se ao "intro" estimado em barTime/currentBar e
+   subtrai-se do tempo útil do slot em chordSlot, pra não empurrar
+   deriva pro fim; o ajuste fino ± (syncAdj) continua por cima.
+   Música com âncoras medidas não leva o offset (a entrada já está
+   medida nelas); um "entryOffset" numérico próprio, se um dia
+   existir, tem precedência. */
+var ENTRY_OFFSET=1.5;
+function entryOffset(song){
+  if(typeof song.entryOffset==="number")return song.entryOffset;
+  return (song.anchors&&song.anchors.length>1)?0:ENTRY_OFFSET;
+}
 /* O iframe do YouTube já vem no HTML (o clipe aparece na hora) e a página
    conversa com ele por postMessage (enablejsapi=1) — sem depender do script
    iframe_api, que era o que segurava o clipe e o play. Se a conversa não
@@ -1672,8 +1690,23 @@ function armPlayWatchdog(ext){
     failPlay();
   },1600);
 }
+/* Tempo que manda na cifra.
+   Com telemetria (comms): o tempo real do player (ytTime, via
+   postMessage infoDelivery e poll de getCurrentTime a cada 60ms).
+   Entre uma telemetria e outra só extrapola com ytState===1
+   (tocando de fato) e com teto de 2,5s desde a última telemetria —
+   nada de andar pelo relógio local desde o clique: carregamento,
+   buffer (3), pausa (2) e cued (5) congelam a cifra em ytTime, e o
+   seek move junto (seekToTime) até a telemetria confirmar. Se o
+   estado nunca vier mas o currentTime avançar, a cifra segue em
+   degraus pela telemetria — ancorada no tempo real, nunca adiantada.
+   Sem telemetria (!comms, player barrado): fallback estimado —
+   relógio local desde o clique/seek, com o mesmo offset de entrada
+   de 1,5s aplicado via intro+entryOffset em barTime/currentBar
+   (a cifra espera a intro do vídeo do mesmo jeito); o rótulo
+   "sincronia estimada" fica à vista. */
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  if(comms)return ytTime+(ytState===1?Math.min((Date.now()-ytStamp)/1000,2.5)*SPEEDS[speedIdx]:0);
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -1849,7 +1882,7 @@ function chordSlot(song){
   var bpmSlot=(song.beats||2)*60/song.bpm;
   var dur=comms?ytDur:0;
   if(!dur||!bars.length)return bpmSlot;
-  var usable=Math.max(dur-song.intro-2,10);
+  var usable=Math.max(dur-song.intro-entryOffset(song)-2,10);
   var fitSlot=usable/bars.length;
   return Math.max(bpmSlot*0.8,Math.min(bpmSlot*1.25,fitSlot));
 }
@@ -1869,7 +1902,7 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*slot;
   }
-  return song.intro+syncAdj+i*chordSlot(song);
+  return song.intro+entryOffset(song)+syncAdj+i*chordSlot(song);
 }
 function seekToTime(t){
   t=Math.max(0,t);
@@ -1879,7 +1912,7 @@ function seekToTime(t){
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur];
-  var start=song.intro+syncAdj;
+  var start=song.intro+entryOffset(song)+syncAdj;
   if(t<start)return 0;
   if(isCalibrated(song)){
     var a=song.anchors,tt=t-syncAdj;
