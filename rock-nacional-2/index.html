@@ -1664,7 +1664,20 @@ function armPlayWatchdog(ext){
 }
 function effectiveTime(){
   if(startPending&&ytState!==1)return localT;
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  /* Com telemetria, o tempo real do player manda: extrapola entre um
+     currentTime e outro SÓ tocando de verdade (ytState===1), com teto
+     de 2,5s desde a última telemetria. Buffer (3), pausa (2), cued (5)
+     e carregamento congelam a cifra em ytTime — nada de andar pelo
+     relógio local (localPlaying) enquanto o vídeo ainda não entrou,
+     que era o que adiantava a cifra em 1–2s. Seek move ytTime junto
+     e a telemetria seguinte confirma/corrige. Se o estado nunca vier
+     mas o currentTime avançar, a cifra segue em degraus pela
+     telemetria: ancorada no tempo real, nunca adiantada. */
+  if(comms)return ytTime+(ytState===1?Math.min((Date.now()-ytStamp)/1000,2.5)*SPEEDS[speedIdx]:0);
+  /* Fallback sem telemetria (player barrado, !comms): relógio local
+     desde o clique. É estimativa — o mesmo ENTRY_OFFSET de 1,5s entra
+     pelo início em barTime/currentBar, e o rótulo na tela segue
+     "sincronia estimada". */
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -1877,19 +1890,28 @@ function renderStrip(barIdx){
    a sincronia é estimada — e o rótulo diz isso. O que dá pra fazer
    sem inventar âncora: ancorar o slot na duração real do vídeo.
    Slot nominal vem do bpm; quando o player informa a duração, o
-   slot efetivo passa a ser (duração − intro − 2s de respiro final)
-   ÷ compassos, com a correção limitada a 0,70–1,40× o nominal pra
-   uma contagem de compassos fora do real não virar andamento
-   absurdo. Assim o último acorde cai perto do fim da faixa em vez
-   de derivar até o fim. barTime, currentBar, seek (chips, refrão,
-   ±10s) e loop leem todos daqui — um cálculo só, sem divergência. */
+   slot efetivo passa a ser (duração − intro − ENTRY_OFFSET − 2s de
+   respiro final) ÷ compassos, com a correção limitada a 0,70–1,40×
+   o nominal pra uma contagem de compassos fora do real não virar
+   andamento absurdo. Assim o último acorde cai perto do fim da
+   faixa em vez de derivar até o fim. barTime, currentBar, seek
+   (chips, refrão, ±10s) e loop leem todos daqui — um cálculo só,
+   sem divergência. */
+/* ENTRY_OFFSET: compensação padrão de 1,5s pelo silêncio/intro inicial
+   típico dos vídeos (1–2s antes de a música entrar de fato). É uma
+   estimativa conservadora documentada, NÃO uma âncora medida: vale só
+   pra música sem âncoras, soma no intro em barTime/currentBar, sai do
+   tempo útil do slot efetivo (pra não empurrar deriva pro fim) e o
+   ajuste fino ± (syncAdj) continua por cima dela. */
+var ENTRY_OFFSET=1.5;
+function entryOffset(song){return (song.anchors&&song.anchors.length>1)?0:ENTRY_OFFSET;}
 function nominalSlot(song){
   return song.slot||(song.beats||2)*60/song.bpm;
 }
 function effectiveSlot(){
   var song=SONGS[cur],nominal=nominalSlot(song);
   if(!(comms&&ytDur>0)||!bars.length)return nominal;
-  var anchored=(ytDur-song.intro-2)/bars.length;
+  var anchored=(ytDur-song.intro-entryOffset(song)-2)/bars.length;
   var ratio=Math.max(0.70,Math.min(1.40,anchored/nominal));
   return nominal*ratio;
 }
@@ -1913,7 +1935,7 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*slot;
   }
-  return song.intro+syncAdj+i*effectiveSlot();
+  return song.intro+entryOffset(song)+syncAdj+i*effectiveSlot();
 }
 function seekToTime(t){
   t=Math.max(0,t);
@@ -1923,7 +1945,7 @@ function seekToTime(t){
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur];
-  var start=song.intro+syncAdj;
+  var start=song.intro+entryOffset(song)+syncAdj;
   if(t<start)return 0;
   if(hasAnchors(song)){
     var a=song.anchors,tt=t-syncAdj;
