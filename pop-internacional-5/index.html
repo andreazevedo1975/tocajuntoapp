@@ -1636,8 +1636,22 @@ var cur=0,semi=0,speedIdx=0,syncAdj=0;
 var SPEEDS=[1,0.75,0.5,1.25];
 /* O iframe já vem no HTML, atrás da máscara do vinil, e a página
    conversa com ele por postMessage (enablejsapi=1) — sem depender do
-   script iframe_api. Se a conversa não estabelecer, a cifra anda por
-   um relógio local e o vinil continua na tela com o aviso. */
+   script iframe_api. A posição da cifra é função do tempo REAL do
+   player (currentTime da telemetria): ela só anda com o player em
+   estado tocando, nunca pelo relógio local desde o clique — era isso
+   que adiantava a cifra nos 1–2s de carga/buffer/silêncio inicial do
+   vídeo. Sem telemetria, o relógio local só entra quando o fallback
+   é declarado (ver localClockArmed); antes disso a cifra fica
+   congelada e o vinil continua na tela com o aviso. */
+/* Offset de entrada mínimo estimado (silêncio/intro inicial típico do
+   vídeo, NÃO medido por música): entrada = max(intro, 1,5s). Nesta
+   parte o intro já é 3s em todas as músicas, ou seja, a compensação
+   já está embutida e maior — somar 1,5s por cima duplicaria o atraso.
+   O ajuste fino ± (syncAdj) continua por cima de tudo. */
+var ENTRY_OFFSET_MIN=1.5;
+/* Teto de extrapolação além do último currentTime recebido: se a
+   telemetria travar, a cifra congela em vez de correr na frente. */
+var EXTRAPOLATION_CAP=2;
 var comms=false,ytState=-1,ytTime=0,ytDur=0,ytStamp=0,endedHandled=false;
 var embedBlocked=false,embedWatch=null;
 /* Erro 153 = o YouTube não conseguiu identificar quem incorpora o player
@@ -1664,7 +1678,15 @@ function loadEmbed(autoplay,start){
   var frame=ytFrame();
   frame.dataset.video=SONGS[cur].video;
   frame.dataset.configured="1";
+  /* Player novo (fachada/troca/retry): o estado anterior não vale mais.
+     Congela os dois relógios na posição atual e espera o novo player
+     reportar tocando (estado 1) pra cifra voltar a andar — durante a
+     recarga e o buffer ela não adianta pelo relógio local. Se o
+     fallback local já foi declarado nesta música, ele segue daqui. */
+  var t=effectiveTime();
   comms=false;apiReady=false;apiPlayer=null;
+  ytTime=t;ytStamp=Date.now();setLocalT(t);
+  ytState=autoplay?3:-1;
   frame.src=embedUrl(SONGS[cur].video,autoplay,start);
   armEmbedWatch();ytHandshake();
 }
@@ -1676,7 +1698,10 @@ function handleEmbedError(code){
     loadEmbed(localPlaying,effectiveTime());
     return;
   }
-  /* os dois hosts barrados: capa + caminho pro YouTube, cifra no relógio local */
+  /* os dois hosts barrados: capa + caminho pro YouTube. É aqui que o
+     fallback é declarado: só agora o relógio local arma (da posição
+     atual, sem salto) e a cifra passa a andar sem o fundo. */
+  armLocalClock();
   embedBlocked=true;comms=false;apiReady=false;
   clearTimeout(embedWatch);
   clipVisible=false;updateClipBtn();syncPoster();
@@ -1694,6 +1719,9 @@ function handleEmbedError(code){
    clipVisible só vira true no botão "Ver clipe". */
 var clipVisible=false;
 function markEmbedOk(){
+  /* Telemetria estabelecida: quem manda na posição é o currentTime
+     real do player; o relógio local de fallback desarma. */
+  localClockArmed=false;
   embedBlocked=false;embedError=false;clearTimeout(embedWatch);
   var f=$("embedFallback");
   if(f)f.style.display="none";
@@ -1739,7 +1767,9 @@ function armEmbedWatch(){
   clearTimeout(embedWatch);
   embedWatch=setTimeout(function(){
     if(comms)return;
-    embedBlocked=true;
+    /* Sem telemetria em 6s o embed foi declarado barrado neste
+       aparelho: só agora o fallback local arma e a cifra anda. */
+    embedBlocked=true;armLocalClock();
     var f=$("embedFallback");
     if(f)f.style.display="flex";
   },6000);
@@ -1795,8 +1825,13 @@ function armMuteWatchdog(){
 function startPlayback(){
   var t=effectiveTime();
   soundWanted=true;endedHandled=false;reloadTried=false;
+  /* localPlaying é só intenção/UI (vinil girando, botão Pausar durante
+     o buffer): NÃO dirige o relógio. A cifra só anda quando o player
+     reportar tocando — ou, se o fallback já foi declarado nesta
+     música (embed barrado), pelo relógio local a partir do clique. */
   localPlaying=true;setLocalT(t);ytTime=t;ytStamp=Date.now();
   if(ytState!==1)ytState=3;
+  if(embedBlocked&&!comms)armLocalClock();
   if(!embedBlocked&&(ytMuted!==false||ytVolume===0)){
     /* fachada: recarrega com autoplay e som dentro do próprio clique */
     ytMuted=null;
@@ -1808,6 +1843,20 @@ function startPlayback(){
   setPlayingUI();syncPoster();
 }
 var localPlaying=false,localT=0,localStamp=0;
+/* Fallback sem telemetria: o relógio local só arma quando o fallback
+   é DECLARADO — failPlay (watchdog esgotado sem telemetria) ou
+   embedBlocked (os dois hosts barrados / 6s sem resposta). Antes
+   disso a posição fica congelada em localT, mesmo com o play
+   apertado: é a espera do player carregar, e a cifra não pode andar
+   nela. Se a telemetria estabelecer depois, ytTime assume a posição
+   (snap pro tempo real) e o fallback desarma. Trocar de música
+   desarma: cada música tenta o player de novo. */
+var localClockArmed=false;
+function armLocalClock(){
+  /* arma da posição atual, sem salto pelo tempo já esperado */
+  setLocalT(effectiveTime());
+  localClockArmed=true;
+}
 function ytFrame(){return document.getElementById("yt");}
 function ytSend(obj){var f=ytFrame();if(f&&f.contentWindow)f.contentWindow.postMessage(JSON.stringify(obj),"*");}
 function ytCmd(func,args){
@@ -1819,8 +1868,12 @@ function ytCmd(func,args){
 }
 function showPlayHint(show){var h=$("playHint");if(h)h.style.display=show?"":"none";}
 function failPlay(){
-  /* com telemetria do player e sem tocar, não deixa a cifra andar muda */
+  /* Watchdog esgotado. Com telemetria do player e sem tocar, não
+     deixa a cifra andar muda. Sem telemetria nenhuma, é aqui que o
+     fallback é declarado: o relógio local arma e a cifra roda sem o
+     fundo (o aviso abaixo explica o caminho). */
   if(comms||apiReady){localPlaying=false;if(ytState!==1)ytState=2;setPlayingUI();}
+  else armLocalClock();
   syncPoster();
   var h=$("playHint");
   if(h)h.innerHTML=embedBlocked?
@@ -1848,8 +1901,18 @@ function armPlayWatchdog(ext){
   },1600);
 }
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
-  if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
+  if(comms){
+    /* Só extrapola com o player TOCANDO de verdade (ytState===1), a
+       partir do último currentTime real recebido, com teto de 2s:
+       carga da fachada, buffer e pausa congelam a cifra junto com o
+       vídeo. localPlaying (intenção do clique) não entra aqui. */
+    if(ytState!==1)return ytTime;
+    var extra=(Date.now()-ytStamp)/1000*SPEEDS[speedIdx];
+    return ytTime+Math.min(Math.max(extra,0),EXTRAPOLATION_CAP);
+  }
+  /* Sem telemetria: só anda no fallback declarado; antes, congelada. */
+  if(localPlaying&&localClockArmed)
+    return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
 function setLocalT(t){localT=Math.max(0,t);localStamp=Date.now();}
@@ -2077,8 +2140,11 @@ function anchorSlot(song){
   var a=song.anchors;
   return (a[a.length-1][1]-a[0][1])/Math.max(a[a.length-1][0]-a[0][0],1);
 }
+/* Entrada do primeiro acorde: max(intro, ENTRY_OFFSET_MIN), sem somar
+   o offset por cima do intro (que já cobre o silêncio inicial). */
+function entryOffset(song){return Math.max(song.intro||0,ENTRY_OFFSET_MIN);}
 function barTime(i){
-  var song=SONGS[cur],dur=(comms&&ytDur)?ytDur:(song.dur||0);
+  var song=SONGS[cur],dur=(comms&&ytDur)?ytDur:(song.dur||0),entrada=entryOffset(song);
   /* Música calibrada: interpola entre as âncoras medidas na gravação
      (entrada, voz, refrões e fim), corrigindo a deriva do andamento. */
   if(song.anchors&&song.anchors.length>1){
@@ -2093,21 +2159,24 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*anchorSlot(song);
   }
-  if(song.slot)return song.intro+syncAdj+i*song.slot;
-  if(!dur)return song.intro+syncAdj+i*(120/song.bpm);
-  var usable=Math.max(dur-song.intro-2,10);
-  return song.intro+syncAdj+usable*(i/bars.length);
+  if(song.slot)return entrada+syncAdj+i*song.slot;
+  if(!dur)return entrada+syncAdj+i*(120/song.bpm);
+  var usable=Math.max(dur-entrada-2,10);
+  return entrada+syncAdj+usable*(i/bars.length);
 }
 function seekToTime(t){
   t=Math.max(0,t);
   ytCmd("seekTo",[t,true]);
+  /* A cifra pula pro alvo e congela nele durante o buffer do seek:
+     só volta a andar quando o player reportar tocando de novo, com
+     currentTime fresco. No fallback local declarado, segue do alvo. */
   ytTime=t;ytStamp=Date.now();setLocalT(t);
+  if(comms&&ytState===1)ytState=3;
 }
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
-  var song=SONGS[cur],dur=(comms&&ytDur)?ytDur:(song.dur||0);
-  var start=song.intro+syncAdj;
-  if(t<start)return 0;
+  var song=SONGS[cur],dur=(comms&&ytDur)?ytDur:(song.dur||0),entrada=entryOffset(song);
+  var start=entrada+syncAdj;
   if(song.anchors&&song.anchors.length>1){
     var a=song.anchors,tt=t-syncAdj;
     if(tt<=a[0][1])return 0;
@@ -2120,9 +2189,10 @@ function currentBar(t){
     }
     return bars.length-1;
   }
+  if(t<start)return 0;
   if(song.slot)return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/song.slot)));
   if(!dur)return Math.min(bars.length-1,Math.floor((t-start)/(120/song.bpm)));
-  var usable=Math.max(dur-song.intro-2,10);
+  var usable=Math.max(dur-entrada-2,10);
   return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/usable*bars.length)));
 }
 function showBar(i){
@@ -2181,7 +2251,7 @@ function selectSong(i,autoplay){
   $("posterSub").textContent=s.artist+" · gravação original";
   if(!comms){$("embedFallback").style.display="none";armEmbedWatch();}
   syncPoster();
-  localPlaying=false;setLocalT(0);resetVinylAngle();
+  localPlaying=false;localClockArmed=false;setLocalT(0);resetVinylAngle();
   if(loopOn)setLoop(false);
   updateFavBtn();
   if("mediaSession" in navigator&&window.MediaMetadata){
@@ -2210,7 +2280,13 @@ function selectSong(i,autoplay){
     loadEmbed(autoplay,0);
   }
   clearTimeout(playWatch);showPlayHint(false);reloadTried=false;
-  if(autoplay){localPlaying=true;setPlayingUI();syncPoster();ensureAudibleSoon();armPlayWatchdog();armMuteWatchdog();}
+  if(autoplay){
+    /* intenção de tocar; a cifra espera o player reportar tocando,
+       salvo se o embed já foi declarado barrado neste aparelho */
+    localPlaying=true;
+    if(embedBlocked&&!comms)armLocalClock();
+    setPlayingUI();syncPoster();ensureAudibleSoon();armPlayWatchdog();armMuteWatchdog();
+  }
 }
 /* Tempo e estado chegam por postMessage do próprio player incorporado. */
 window.addEventListener("message",function(e){
@@ -2243,6 +2319,15 @@ window.addEventListener("message",function(e){
 });
 function handleState(state){
   if(typeof state!=="number")return;
+  /* Estado vindo do player = telemetria viva: o fallback local desarma
+     e quem manda na posição é o currentTime real. */
+  localClockArmed=false;
+  /* Saindo de tocando (pausa/buffer/fim/cued): congela a posição onde
+     ela está antes de trocar o estado — buffer não adianta a cifra.
+     Entrando em tocando: reseta o stamp, pra nunca extrapolar a
+     partir de um stamp velho (salto pra frente ao retomar). */
+  if(ytState===1&&state!==1){ytTime=effectiveTime();ytStamp=Date.now();}
+  if(ytState!==1&&state===1)ytStamp=Date.now();
   ytState=state;
   if(state===1){localPlaying=true;ensureAudible();endedHandled=false;reloadTried=false;clearTimeout(playWatch);showPlayHint(false);}
   if(state===2||state===5)localPlaying=false;
