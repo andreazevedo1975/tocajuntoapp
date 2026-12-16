@@ -1136,7 +1136,11 @@ button.edchip:hover{color:var(--ink);border-color:var(--lilac)}
    (0/100 calibradas): a sincronia é ESTIMADA pelo andamento — cada acorde
    dura beats×60/bpm a partir da intro, e a progressão final se repete
    até o fim da faixa em vez de esticar os 92 compassos pela duração.
-   O ajuste fino de sincronia corrige o adianto/atraso na mão. */
+   Sem âncoras medidas: intro estimado + offset de entrada padrão de
+   1,5s (estimativa do silêncio/intro inicial do vídeo, ver ENTRY_OFFSET),
+   e a posição da cifra deriva do tempo real do player, com teto de
+   2,5s de extrapolação entre telemetrias. O ajuste fino de sincronia
+   corrige o adianto/atraso na mão, por cima do offset. */
 var SONGS=[
  {"title": "Love of a Lifetime", "artist": "FireHouse", "year": 1990, "key": "D", "bpm": 72, "video": "5ETENrv8cnU", "level": 1, "plan": "basico", "intro": 3.0, "beats": 4, "sections": [["Intro", ["D", "A", "Bm", "G"], 1], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Solo", ["D", "A", "Bm", "G"], 2], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Solo", ["D", "A", "Bm", "G"], 2], ["Refrão final", ["D", "A", "Bm", "G"], 2]], "dur": 288},
  {"title": "Amazing", "artist": "Aerosmith", "year": 1993, "key": "D", "bpm": 72, "video": "zSmOvYzSeaQ", "level": 2, "plan": "basico", "intro": 3.0, "beats": 4, "sections": [["Intro", ["D", "A", "Bm", "G"], 1], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Solo", ["D", "A", "Bm", "G"], 2], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Verso", ["D", "A", "Bm", "G"], 2], ["Refrão", ["D", "A", "Bm", "G"], 2], ["Solo", ["D", "A", "Bm", "G"], 2], ["Refrão final", ["D", "A", "Bm", "G"], 2]], "dur": 410},
@@ -1731,8 +1735,19 @@ function armPlayWatchdog(ext){
     failPlay();
   },1600);
 }
+/* O tempo real do player manda: com telemetria (comms), a extrapolação
+   entre um currentTime e outro só roda com ytState===1 (tocando de
+   verdade), com teto de 2,5s desde a última telemetria. Buffer (3),
+   pausa (2), cued (5) e carregamento congelam a cifra em ytTime; o
+   seek move junto e a telemetria seguinte confirma. Se o estado nunca
+   vier mas o currentTime avançar, a cifra segue em degraus pela
+   telemetria — ancorada no tempo real, nunca adiantada.
+   Fallback sem telemetria (!comms, player barrado): relógio local
+   desde o clique/seek, com o mesmo offset de entrada de 1,5s aplicado
+   em barTime/currentBar. É estimativa (rótulo "sincronia estimada"
+   mantido na tela), não medição. */
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  if(comms)return ytTime+(ytState===1?Math.min((Date.now()-ytStamp)/1000,2.5)*SPEEDS[speedIdx]:0);
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -1744,6 +1759,19 @@ function setPlayingUI(){
   updateMask();
 }
 var bars=[]; /* {chord, section} */
+/* Offset de entrada padrão de 1,5s: estimativa conservadora do
+   silêncio/intro inicial típico de 1–2s do vídeo antes de a música
+   entrar de fato — NÃO é âncora medida. Somado ao intro em barTime e
+   currentBar e subtraído do tempo útil no buildBars, pra não empurrar
+   deriva pro fim. Música com âncoras medidas não recebe o offset;
+   um entryOffset numérico próprio na música tem precedência sobre o
+   padrão. O ajuste fino syncAdj continua por cima, sem mudar a UI. */
+var ENTRY_OFFSET=1.5;
+function entryOffset(song){
+  if(song.anchors&&song.anchors.length>1)return 0;
+  if(typeof song.entryOffset==="number")return song.entryOffset;
+  return ENTRY_OFFSET;
+}
 /* Duração de cada acorde: o slot calibrado, ou a estimativa pelo
    andamento (beats×60/bpm) quando não há calibração. */
 function songSlot(song){return song.slot||((song.beats||4)*60/(song.bpm||120));}
@@ -1753,7 +1781,7 @@ function buildBars(song){bars=[];song.sections.forEach(function(sec){
   /* Estimada: repete a progressão final até cobrir a duração da faixa,
      mantendo a troca no andamento em vez de desacelerar a cifra. */
   if(isEstimated(song)&&song.dur&&song.sections.length){
-    var need=Math.ceil((song.dur-(song.intro||0))/songSlot(song));
+    var need=Math.ceil((song.dur-(song.intro||0)-entryOffset(song))/songSlot(song));
     var lastSec=song.sections[song.sections.length-1],prog=lastSec[1],k=0;
     while(bars.length<need){
       bars.push({chord:prog[k%prog.length],section:lastSec[0]});k++;}
@@ -1984,8 +2012,9 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*songSlot(song);
   }
-  /* Calibrada pelo slot, ou estimada pelo andamento: intro + i×slot. */
-  return song.intro+syncAdj+i*songSlot(song);
+  /* Calibrada pelo slot, ou estimada pelo andamento:
+     intro + offset de entrada + ajuste fino + i×slot. */
+  return song.intro+entryOffset(song)+syncAdj+i*songSlot(song);
 }
 function seekToTime(t){
   t=Math.max(0,t);
@@ -1995,7 +2024,7 @@ function seekToTime(t){
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur];
-  var start=song.intro+syncAdj;
+  var start=song.intro+entryOffset(song)+syncAdj;
   if(t<start)return 0;
   if(song.anchors&&song.anchors.length>1){
     var a=song.anchors,tt=t-syncAdj;
