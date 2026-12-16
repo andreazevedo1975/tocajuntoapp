@@ -1479,8 +1479,20 @@ function armPlayWatchdog(ext){
     failPlay();
   },1600);
 }
+/* Tempo real do player manda: com telemetria (comms), só extrapola entre
+   um currentTime e outro enquanto o YouTube está tocando de verdade
+   (ytState===1), com teto de 2,5s desde a última telemetria. Buffer,
+   pausa, carregamento e cued congelam a cifra em ytTime — nada de andar
+   pelo relógio local (localPlaying) enquanto o vídeo ainda não entrou,
+   que era o que deixava a cifra adiantada. Seek move ytTime junto e a
+   telemetria seguinte confirma/corrige. Se o estado nunca vier mas o
+   currentTime avançar, a cifra segue em degraus pela telemetria, ainda
+   ancorada no tempo real. Fallback sem telemetria (!comms, player
+   barrado): relógio local desde o clique, com o mesmo offset de entrada
+   de 1,5s aplicado em barTime/currentBar — estimativa, rotulada na tela
+   como "sincronia estimada". */
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  if(comms)return ytTime+(ytState===1?Math.min((Date.now()-ytStamp)/1000,2.5)*SPEEDS[speedIdx]:0);
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -1685,12 +1697,20 @@ function renderStrip(barIdx){
 /* Sincronia honesta: "calibrada" só com âncoras medidas na gravação.
    Sem âncora (todas as 100 desta parte), a sincronia é estimada: o
    tempo de cada acorde (slot) sai da duração real do vídeo quando o
-   player a informa (ytDur) — slot = duração ÷ nº de acordes, pra
-   cifra começar e terminar junto com a faixa. Antes de a duração
-   chegar (ou com o player barrado), vale uma estimativa genérica de
-   2,1s por acorde, rotulada como estimada. Nada de BPM, intro ou
-   timestamp inventado apresentado como medido; o ajuste fino
-   (±0,1s) continua valendo por cima da estimativa. */
+   player a informa (ytDur) — slot = (duração − offset de entrada) ÷
+   nº de acordes, pra cifra começar e terminar junto com a faixa.
+   Antes de a duração chegar (ou com o player barrado), vale uma
+   estimativa genérica de 2,1s por acorde, rotulada como estimada.
+   Nada de BPM, intro ou timestamp inventado apresentado como medido;
+   o ajuste fino (±0,1s) continua valendo por cima da estimativa.
+   Nesta parte o campo intro das músicas não é usado: quem segura a
+   entrada da cifra é só o ENTRY_OFFSET abaixo. */
+/* Offset de entrada padrão: 1,5s de silêncio/intro típico no começo
+   dos vídeos do YouTube (a música demora 1–2s pra entrar de fato).
+   É uma estimativa conservadora, NÃO uma âncora medida por música;
+   só vale pra música sem âncoras e o ajuste fino ± soma por cima. */
+var ENTRY_OFFSET=1.5;
+function entryOffset(song){return (song.anchors&&song.anchors.length>1)?0:ENTRY_OFFSET;}
 function isCalibrated(song){return !!(song.anchors&&song.anchors.length>1);}
 function anchorSlot(song){
   var a=song.anchors;
@@ -1699,7 +1719,7 @@ function anchorSlot(song){
 function estSlot(){
   var song=SONGS[cur];
   if(isCalibrated(song))return anchorSlot(song);
-  if(comms&&ytDur>0&&bars.length)return ytDur/bars.length;
+  if(comms&&ytDur>entryOffset(song)&&bars.length)return (ytDur-entryOffset(song))/bars.length;
   return 2.1;
 }
 function estBpm(){
@@ -1731,7 +1751,9 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*slot;
   }
-  return syncAdj+i*estSlot();
+  /* Sem âncoras: offset de entrada como termo inicial, ajuste fino ±
+     por cima; o slot já desconta o offset do tempo útil do vídeo. */
+  return entryOffset(song)+syncAdj+i*estSlot();
 }
 function seekToTime(t){
   t=Math.max(0,t);
@@ -1741,7 +1763,8 @@ function seekToTime(t){
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur];
-  if(t<syncAdj)return 0;
+  var start=entryOffset(song)+syncAdj;
+  if(t<start)return 0;
   if(isCalibrated(song)){
     var a=song.anchors,tt=t-syncAdj;
     if(tt<=a[0][1])return 0;
@@ -1754,7 +1777,7 @@ function currentBar(t){
     }
     return bars.length-1;
   }
-  return Math.max(0,Math.min(bars.length-1,Math.floor((t-syncAdj)/estSlot())));
+  return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/estSlot())));
 }
 function showBar(i){
   if(i===lastBar)return;lastBar=i;
