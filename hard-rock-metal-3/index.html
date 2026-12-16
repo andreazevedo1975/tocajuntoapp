@@ -1127,7 +1127,14 @@ button.edchip:hover{color:var(--ink);border-color:var(--lilac)}
    ("beats" tempos por acorde). Com "anchors" ([compasso, segundo] medidos
    na faixa: entrada, voz, refrões e fim), o tempo de cada acorde interpola
    entre as âncoras. Sem "slot", a sequência é distribuída pela duração
-   do vídeo. */
+   do vídeo.
+   Sincronia: nenhuma música desta parte tem âncoras medidas — o "intro" é
+   estimado e ganha o offset padrão de entrada de 1,5s (ENTRY_OFFSET,
+   estimativa conservadora do silêncio/intro inicial do vídeo, não é âncora
+   medida). A posição da cifra deriva do tempo real do player
+   (currentTime), com extrapolação entre telemetrias só tocando e com teto
+   de 2,5s; sem telemetria, relógio local + o mesmo offset (estimativa,
+   rótulo "sincronia estimada" na tela). */
 var SONGS=[
  {"title": "Enter Sandman", "artist": "Metallica", "year": 1991, "key": "Em", "bpm": 123, "video": "CD-E-LDc384", "level": 1, "plan": "basico", "intro": 3.0, "beats": 4, "sections": [["Intro", ["Em", "D", "C", "B7"], 1], ["Verso", ["Em", "D", "C", "B7"], 2], ["Refrão", ["Em", "D", "C", "B7"], 2], ["Verso", ["Em", "D", "C", "B7"], 2], ["Refrão", ["Em", "D", "C", "B7"], 2], ["Solo", ["Em", "D", "C", "B7"], 2], ["Verso", ["Em", "D", "C", "B7"], 2], ["Refrão", ["Em", "D", "C", "B7"], 2], ["Ponte", ["Em", "D", "C", "B7"], 2], ["Refrão final", ["Em", "D", "C", "B7"], 2]], "dur": 331},
  {"title": "Smells Like Teen Spirit", "artist": "Nirvana", "year": 1991, "key": "F", "bpm": 117, "video": "hTWKbfoikeg", "level": 1, "plan": "basico", "intro": 3.0, "beats": 4, "sections": [["Intro", ["F", "Bb", "Ab", "Db"], 1], ["Verso", ["F", "Bb", "Ab", "Db"], 2], ["Refrão", ["F", "Bb", "Ab", "Db"], 2], ["Verso", ["F", "Bb", "Ab", "Db"], 2], ["Refrão", ["F", "Bb", "Ab", "Db"], 2], ["Solo", ["F", "Bb", "Ab", "Db"], 2], ["Verso", ["F", "Bb", "Ab", "Db"], 2], ["Refrão", ["F", "Bb", "Ab", "Db"], 2], ["Ponte", ["F", "Bb", "Ab", "Db"], 2], ["Refrão final", ["F", "Bb", "Ab", "Db"], 2]], "dur": 279},
@@ -1483,6 +1490,20 @@ function diagramSVG(c){
 
 var cur=0,semi=0,speedIdx=0,syncAdj=0;
 var SPEEDS=[1,0.75,0.5,1.25];
+/* Offset de entrada padrão: muitos vídeos têm 1–2s de silêncio/intro antes
+   de a música entrar de fato; 1,5s é a estimativa conservadora desse atraso
+   (documentada como estimativa — NÃO é âncora medida por música). Soma ao
+   "intro" estimado em barTime/currentBar e sai do tempo útil do slot, pra
+   não empurrar deriva pro fim. Música com âncoras medidas já tem a entrada
+   real, então o offset é 0; um "entryOffset" numérico próprio da música
+   tem precedência sobre o padrão. O ajuste fino ± (syncAdj) continua por
+   cima, sem mudar clamp nem UI. */
+var ENTRY_OFFSET=1.5;
+function entryOffset(song){
+  if(song.anchors&&song.anchors.length>1)return 0;
+  if(typeof song.entryOffset==="number")return song.entryOffset;
+  return ENTRY_OFFSET;
+}
 /* O iframe do YouTube já vem no HTML (o clipe aparece na hora) e a página
    conversa com ele por postMessage (enablejsapi=1) — sem depender do script
    iframe_api, que era o que segurava o clipe e o play. Se a conversa não
@@ -1633,7 +1654,21 @@ function armPlayWatchdog(ext){
   },1600);
 }
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  /* Com telemetria, o tempo real do player manda: entre um currentTime e
+     outro só extrapola com o vídeo TOCANDO de verdade (ytState===1) e com
+     teto de 2,5s desde a última telemetria. Carregamento inicial, buffer
+     (3), pausa (2) e cued (5) congelam a cifra em ytTime — ela nunca anda
+     pelo relógio local enquanto o vídeo está parado ou em silêncio, que
+     era o que adiantava a cifra em 1–2s. Se o estado nunca vier mas o
+     currentTime avançar, a cifra segue em degraus pela telemetria,
+     ancorada no tempo real. Seek move ytTime junto e a telemetria
+     seguinte confirma/corrige. Os dois canais seguem: postMessage
+     infoDelivery e o poll de getCurrentTime a cada 60ms.
+     Sem telemetria (!comms, player barrado): fallback estimado — relógio
+     local desde o clique/seek, com o mesmo offset de entrada de 1,5s
+     aplicado em barTime/currentBar; é estimativa, e a tela mantém o
+     rótulo "sincronia estimada". */
+  if(comms)return ytTime+(ytState===1?Math.min((Date.now()-ytStamp)/1000,2.5)*SPEEDS[speedIdx]:0);
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -1870,10 +1905,13 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*song.slot;
   }
-  if(song.slot)return song.intro+syncAdj+i*song.slot;
-  if(!dur)return song.intro+syncAdj+i*(120/song.bpm);
-  var usable=Math.max(dur-song.intro-2,10);
-  return song.intro+syncAdj+usable*(i/bars.length);
+  /* Sem âncoras: entrada = intro estimado + offset padrão (1,5s) + ajuste
+     fino ± por cima; o offset também sai do tempo útil do slot. */
+  var start=song.intro+entryOffset(song)+syncAdj;
+  if(song.slot)return start+i*song.slot;
+  if(!dur)return start+i*(120/song.bpm);
+  var usable=Math.max(dur-song.intro-entryOffset(song)-2,10);
+  return start+usable*(i/bars.length);
 }
 function seekToTime(t){
   t=Math.max(0,t);
@@ -1883,7 +1921,10 @@ function seekToTime(t){
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur],dur=(comms&&ytDur)?ytDur:(song.dur||0);
-  var start=song.intro+syncAdj;
+  /* Mesmo início de barTime (intro + offset de entrada + ajuste fino ±),
+     pra os dois continuarem inversos exatos; com âncoras o offset é 0 e o
+     ramo das âncoras abaixo usa só o syncAdj, como antes. */
+  var start=song.intro+entryOffset(song)+syncAdj;
   if(t<start)return 0;
   if(song.anchors&&song.anchors.length>1){
     var a=song.anchors,tt=t-syncAdj;
@@ -1899,7 +1940,7 @@ function currentBar(t){
   }
   if(song.slot)return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/song.slot)));
   if(!dur)return Math.min(bars.length-1,Math.floor((t-start)/(120/song.bpm)));
-  var usable=Math.max(dur-song.intro-2,10);
+  var usable=Math.max(dur-song.intro-entryOffset(song)-2,10);
   return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/usable*bars.length)));
 }
 function showBar(i){
