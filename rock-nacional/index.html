@@ -1727,8 +1727,33 @@ function armPlayWatchdog(ext){
     failPlay();
   },1600);
 }
+/* Offset de entrada padrão: muitos vídeos do YouTube têm 1–2s de
+   silêncio/intro antes de a música entrar de fato. 1,5s é uma
+   estimativa conservadora desse atraso típico — NÃO é âncora medida
+   por música. Vale só pra música sem âncoras (com âncoras medidas, o
+   tempo real da gravação já manda) e entra somado ao "intro" em
+   barTime/currentBar e subtraído do tempo útil do slot efetivo, pra
+   não empurrar deriva pro fim. O ajuste fino ± (syncAdj) continua
+   por cima, pra corrigir música a música no ouvido. */
+var ENTRY_OFFSET=1.5;
+function entryOffset(song){
+  return (song.anchors&&song.anchors.length>1)?0:ENTRY_OFFSET;
+}
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  /* Com telemetria, o tempo real do player manda: só extrapola entre
+     um currentTime e outro quando o player está tocando de fato
+     (ytState===1), com teto de 2,5s desde a última telemetria.
+     Buffer (3), pausa (2), cued (5) e carregamento congelam a cifra
+     em ytTime — nada de andar pelo relógio local enquanto o vídeo
+     ainda não entrou (era a cifra adiantada de 1–2s). Seek move
+     ytTime junto e a telemetria seguinte confirma/corrige. Se o
+     estado nunca vier mas o currentTime avançar, a cifra segue em
+     degraus pela telemetria, ainda ancorada no tempo real. */
+  if(comms)return ytTime+(ytState===1?Math.min((Date.now()-ytStamp)/1000,2.5)*SPEEDS[speedIdx]:0);
+  /* Fallback sem telemetria (player barrado): relógio local desde o
+     clique como aproximação do tempo do vídeo. É estimativa — o
+     mesmo ENTRY_OFFSET entra via barTime/currentBar, e o rótulo
+     "sincronia estimada" segue na tela. */
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -1919,7 +1944,7 @@ function renderStrip(barIdx){
    medidas na gravação, então o "slot" (segundos por acorde) vem do
    andamento. Pra cifra não derivar até o fim, quando a duração real
    do vídeo chega o slot é reescalado: a diferença entre a duração
-   real e o plano (intro + slot × compassos) se espalha pela música
+   real e o plano (intro + ENTRY_OFFSET + slot × compassos) se espalha pela música
    inteira. O clamp de 0,80–1,25 impede que um clipe com abertura
    ou encerramento longo distorça o andamento. Sem duração real
    ainda (player não respondeu), vale o slot do andamento. O mesmo
@@ -1929,7 +1954,7 @@ function effectiveSlot(song){
   var dur=comms?ytDur:0;
   if(!dur||!bars.length)return song.slot;
   var planned=song.slot*bars.length;
-  var usable=Math.max(dur-2-song.intro,10);
+  var usable=Math.max(dur-2-song.intro-entryOffset(song),10);
   var ratio=Math.max(0.80,Math.min(1.25,usable/planned));
   return song.slot*ratio;
 }
@@ -1949,10 +1974,10 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*slot;
   }
-  if(song.slot)return song.intro+syncAdj+i*slot;
-  if(!dur)return song.intro+syncAdj+i*(120/song.bpm);
-  var usable=Math.max(dur-song.intro-2,10);
-  return song.intro+syncAdj+usable*(i/bars.length);
+  if(song.slot)return song.intro+entryOffset(song)+syncAdj+i*slot;
+  if(!dur)return song.intro+entryOffset(song)+syncAdj+i*(120/song.bpm);
+  var usable=Math.max(dur-song.intro-entryOffset(song)-2,10);
+  return song.intro+entryOffset(song)+syncAdj+usable*(i/bars.length);
 }
 function seekToTime(t){
   t=Math.max(0,t);
@@ -1962,7 +1987,7 @@ function seekToTime(t){
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur],dur=comms?ytDur:0;
-  var start=song.intro+syncAdj;
+  var start=song.intro+entryOffset(song)+syncAdj;
   if(t<start)return 0;
   if(song.anchors&&song.anchors.length>1){
     var a=song.anchors,tt=t-syncAdj;
@@ -1978,7 +2003,7 @@ function currentBar(t){
   }
   if(song.slot)return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/effectiveSlot(song))));
   if(!dur)return Math.min(bars.length-1,Math.floor((t-start)/(120/song.bpm)));
-  var usable=Math.max(dur-song.intro-2,10);
+  var usable=Math.max(dur-song.intro-entryOffset(song)-2,10);
   return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/usable*bars.length)));
 }
 function showBar(i){
