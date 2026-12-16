@@ -2466,8 +2466,23 @@ function armPlayWatchdog(ext){
     failPlay();
   },1600);
 }
+/* Posição da cifra = tempo real do player YouTube (telemetria
+   postMessage/getCurrentTime). Entre amostras, extrapola no máximo
+   1s e só com o player em estado "tocando" (1): clique, carga,
+   buffering (3), pausa (2), cued (5) e seek NÃO movem a cifra —
+   localPlaying é só intenção (botão/vinil/watchdog/som), quem move
+   o relógio é o player tocando de verdade.
+   Fallback documentado: sem telemetria (embed barrado, comms=false)
+   não há tempo real pra seguir — a cifra anda por relógio local
+   desde o clique e pode adiantar pelo tempo de carga do vídeo;
+   o aviso na tela já manda abrir no YouTube e dar play junto. */
+var MAX_EXTRAPOLATE=1.0;
 function effectiveTime(){
-  if(comms)return ytTime+((ytState===1||localPlaying)?(Date.now()-ytStamp)/1000*SPEEDS[speedIdx]:0);
+  if(comms){
+    if(ytState===1)
+      return ytTime+Math.min((Date.now()-ytStamp)/1000*SPEEDS[speedIdx],MAX_EXTRAPOLATE);
+    return ytTime;
+  }
   if(localPlaying)return localT+(Date.now()-localStamp)/1000*SPEEDS[speedIdx];
   return localT;
 }
@@ -2657,6 +2672,16 @@ function renderStrip(barIdx){
     el.addEventListener("click",function(){seekToBar(+el.dataset.bar);});
   });
 }
+/* Offset de entrada: nas 14 calibradas (com "slot") a entrada já foi
+   MEDIDA na gravação (intro/âncoras incluem o silêncio inicial do
+   vídeo), então offset extra = 0. Nas 86 estimadas, o "intro" é
+   genérico (3–6s, não medido por música) e os vídeos costumam ter
+   1–2s de intro/silêncio antes da música: soma-se uma folga padrão
+   conservadora de 1,5s. NÃO é medição por música — é padrão
+   documentado; o ajuste fino (±) continua por cima e corrige. */
+var ENTRY_OFFSET_DEFAULT=1.5;
+function entryOffset(song){return song.slot?0:ENTRY_OFFSET_DEFAULT;}
+function songStart(song){return song.intro+entryOffset(song)+syncAdj;}
 function barTime(i){
   var song=SONGS[cur],dur=comms?ytDur:0;
   /* Música calibrada: interpola entre as âncoras medidas na gravação
@@ -2673,22 +2698,33 @@ function barTime(i){
     var last=a[a.length-1];
     return last[1]+syncAdj+(i-last[0])*song.slot;
   }
-  if(song.slot)return song.intro+syncAdj+i*song.slot;
+  if(song.slot)return songStart(song)+i*song.slot;
   /* sem duração do YouTube: cada acorde = 4 tempos (240/bpm), igual
      às calibradas — com 120 a cifra andava 2× rápido no relógio local */
-  if(!dur)return song.intro+syncAdj+i*(240/song.bpm);
-  var usable=Math.max(dur-song.intro-2,10);
-  return song.intro+syncAdj+usable*(i/bars.length);
+  if(!dur)return songStart(song)+i*(240/song.bpm);
+  var usable=Math.max(dur-song.intro-entryOffset(song)-2,10);
+  return songStart(song)+usable*(i/bars.length);
+}
+var seekGuardT=0,seekGuardUntil=0;
+function acceptYtTime(ct){
+  /* logo após um seek o player pode reportar a posição velha;
+     ignora amostra longe do alvo por até 1,5s (cifra fica no alvo) */
+  if(Date.now()<seekGuardUntil&&Math.abs(ct-seekGuardT)>1.5)return false;
+  ytTime=ct;ytStamp=Date.now();return true;
 }
 function seekToTime(t){
   t=Math.max(0,t);
   ytCmd("seekTo",[t,true]);
   ytTime=t;ytStamp=Date.now();setLocalT(t);
+  /* congela no alvo até o player confirmar que está tocando lá:
+     estado 3 (buffering) não extrapola, e a guarda barra a
+     telemetria atrasada com a posição velha */
+  if(comms){ytState=3;seekGuardT=t;seekGuardUntil=Date.now()+1500;}
 }
 function seekToBar(i){seekToTime(barTime(i));}
 function currentBar(t){
   var song=SONGS[cur],dur=comms?ytDur:0;
-  var start=song.intro+syncAdj;
+  var start=songStart(song);
   if(t<start)return 0;
   if(song.anchors&&song.anchors.length>1){
     var a=song.anchors,tt=t-syncAdj;
@@ -2704,7 +2740,7 @@ function currentBar(t){
   }
   if(song.slot)return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/song.slot)));
   if(!dur)return Math.min(bars.length-1,Math.floor((t-start)/(240/song.bpm)));
-  var usable=Math.max(dur-song.intro-2,10);
+  var usable=Math.max(dur-song.intro-entryOffset(song)-2,10);
   return Math.max(0,Math.min(bars.length-1,Math.floor((t-start)/usable*bars.length)));
 }
 function showBar(i){
@@ -2793,7 +2829,7 @@ window.addEventListener("message",function(e){
   if(d.event==="infoDelivery"||d.event==="initialDelivery"){
     var info=d.info||{};
     comms=true;
-    if(typeof info.currentTime==="number"){ytTime=info.currentTime;ytStamp=Date.now();}
+    if(typeof info.currentTime==="number")acceptYtTime(info.currentTime);
     if(typeof info.duration==="number"&&info.duration>0)ytDur=info.duration;
     if(typeof info.muted==="boolean")ytMuted=info.muted;
     if(typeof info.volume==="number")ytVolume=info.volume;
@@ -2815,10 +2851,25 @@ window.addEventListener("message",function(e){
   /* apertou o play antes do player responder: manda de novo agora que ele ouve */
   if(first&&wantPlay){localPlaying=true;if(ytState!==1)ytCmd("playVideo");ensureAudible();setPlayingUI();}
 });
+/* Nas transições, crava a cifra no tempo real do player: ao entrar
+   em "tocando" o relógio parte da posição de verdade (não do
+   clique), e ao pausar/bufferizar/cued/fim congela nela — inclusive
+   pausa feita pelos controles do clipe em "Ver clipe". Respeita a
+   guarda do seek pra amostra velha não puxar a cifra do alvo. */
+function snapYtTime(){
+  if(apiReady&&apiPlayer){try{
+    var ct=apiPlayer.getCurrentTime();
+    if(typeof ct==="number"&&ct>=0&&
+       !(Date.now()<seekGuardUntil&&Math.abs(ct-seekGuardT)>1.5))ytTime=ct;
+  }catch(e){}}
+  ytStamp=Date.now();
+}
 function handleState(state){
   if(typeof state!=="number")return;
   var prevState=ytState;
   ytState=state;
+  if(state===0){var tEnd=ytTime;snapYtTime();if(ytTime<tEnd)ytTime=tEnd;}
+  else if(state===1||state===2||state===3||state===5)snapYtTime();
   if(state===1){localPlaying=true;endedHandled=false;reloadTried=false;clearTimeout(playWatch);
     if(prevState!==1){lastPlayRequestAt=Date.now();unmuteTries=0;showPlayHint(false);}
     ensureAudible();}
@@ -2834,7 +2885,7 @@ function ytHandshake(){if(!comms)ytSend({event:"listening",id:"yt",channel:"widg
 setInterval(function(){
   if(apiReady&&apiPlayer){try{
     var ct=apiPlayer.getCurrentTime(),du=apiPlayer.getDuration();
-    if(typeof ct==="number"&&ct>=0){ytTime=ct;ytStamp=Date.now();}
+    if(typeof ct==="number"&&ct>=0)acceptYtTime(ct);
     if(typeof du==="number"&&du>0)ytDur=du;
   }catch(e){}}
   var t=effectiveTime();
